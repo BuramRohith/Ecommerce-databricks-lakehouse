@@ -1,0 +1,13 @@
+ecommerce-databricks-lakehouse/
+├── data/
+│   └── raw/                             # customers, categories, products, order_dates, orders, order_items
+├── notebooks/
+│   ├── 01_bronze_s3_ingest.py           # Ingest all 6 CSVs from AWS S3 into Bronze Delta tables
+│   ├── 02_silver_1_clean_transform.py   # Clean, deduplicate, cast types & standardize each entity
+│   ├── 03_silver_2_enriched_sales.py    # Join all 6 tables into a unified enriched sales table
+│   └── 04_gold_star_schema_kpis.py      # Build Fact_Sales, Dimensions & Business KPI Marts
+├── powerbi/
+│   ├── Ecommerce_Executive_Dashboard.pbix
+│   └── screenshots/
+├── .gitignore
+└── README.md
