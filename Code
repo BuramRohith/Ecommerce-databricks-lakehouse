@@ -1,0 +1,242 @@
+from pyspark.sql import functions as F
+
+S3_BASE_PATH = "s3a://your-ecommerce-bucket/raw-data"
+TABLES = ["customers", "categories", "products", "order_dates", "orders", "order_items"]
+
+for table_name in TABLES:
+    file_path = f"{S3_BASE_PATH}/{table_name}.csv"
+    
+    bronze_df = (
+        spark.read
+        .option("header", "true")
+        .option("inferSchema", "false")  # Store raw strings in Bronze
+        .csv(file_path)
+        .withColumn("source_file", F.col("_metadata.file_path"))
+        .withColumn("ingested_at", F.current_timestamp())
+    )
+    
+    bronze_table = f"ecom_bronze_{table_name}"
+    bronze_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(bronze_table)
+    print(f"✅ Loaded {bronze_table}: {bronze_df.count():,} rows")
+from pyspark.sql import functions as F
+
+# 1. Silver 1: Customers
+silver1_customers = (
+    spark.table("ecom_bronze_customers")
+    .filter(F.col("customer_id").isNotNull())
+    .dropDuplicates(["customer_id"])
+    .withColumn("customer_id", F.col("customer_id").cast("int"))
+    .withColumn("customer_name", F.initcap(F.trim(F.col("customer_name"))))
+    .withColumn("email", F.lower(F.trim(F.col("email"))))
+    .drop("source_file", "ingested_at")
+)
+silver1_customers.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_customers")
+
+# 2. Silver 1: Categories
+silver1_categories = (
+    spark.table("ecom_bronze_categories")
+    .filter(F.col("category_id").isNotNull())
+    .dropDuplicates(["category_id"])
+    .withColumn("category_id", F.col("category_id").cast("int"))
+    .withColumn("category_name", F.initcap(F.trim(F.col("category_name"))))
+    .drop("source_file", "ingested_at")
+)
+silver1_categories.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_categories")
+
+# 3. Silver 1: Products
+silver1_products = (
+    spark.table("ecom_bronze_products")
+    .filter(F.col("product_id").isNotNull())
+    .dropDuplicates(["product_id"])
+    .withColumn("product_id", F.col("product_id").cast("int"))
+    .withColumn("category_id", F.col("category_id").cast("int"))
+    .withColumn("product_name", F.trim(F.col("product_name")))
+    .withColumn("price", F.col("price").cast("decimal(10,2)"))
+    .drop("source_file", "ingested_at")
+)
+silver1_products.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_products")
+
+# 4. Silver 1: Order Dates
+silver1_dates = (
+    spark.table("ecom_bronze_order_dates")
+    .filter(F.col("date_id").isNotNull())
+    .dropDuplicates(["date_id"])
+    .withColumn("date_id", F.col("date_id").cast("int"))
+    .withColumn("full_date", F.to_date(F.col("full_date")))
+    .drop("source_file", "ingested_at")
+)
+silver1_dates.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_order_dates")
+
+# 5. Silver 1: Orders
+silver1_orders = (
+    spark.table("ecom_bronze_orders")
+    .filter(F.col("order_id").isNotNull() & F.col("customer_id").isNotNull())
+    .dropDuplicates(["order_id"])
+    .withColumn("order_id", F.col("order_id").cast("int"))
+    .withColumn("customer_id", F.col("customer_id").cast("int"))
+    .withColumn("date_id", F.col("date_id").cast("int"))
+    .withColumn("order_status", F.upper(F.trim(F.col("order_status"))))
+    .drop("source_file", "ingested_at")
+)
+silver1_orders.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_orders")
+
+# 6. Silver 1: Order Items
+silver1_items = (
+    spark.table("ecom_bronze_order_items")
+    .filter(F.col("order_item_id").isNotNull() & F.col("order_id").isNotNull())
+    .dropDuplicates(["order_item_id"])
+    .withColumn("order_item_id", F.col("order_item_id").cast("int"))
+    .withColumn("order_id", F.col("order_id").cast("int"))
+    .withColumn("product_id", F.col("product_id").cast("int"))
+    .withColumn("quantity", F.col("quantity").cast("int"))
+    .withColumn("unit_price", F.col("unit_price").cast("decimal(10,2)"))
+    .drop("source_file", "ingested_at")
+)
+silver1_items.write.format("delta").mode("overwrite").saveAsTable("ecom_silver1_order_items")
+
+print("✅ Silver 1 Complete: All 6 entity tables cleaned, typed, and deduplicated.")
+from pyspark.sql import functions as F
+
+items = spark.table("ecom_silver1_order_items").alias("oi")
+orders = spark.table("ecom_silver1_orders").alias("o")
+customers = spark.table("ecom_silver1_customers").alias("c")
+products = spark.table("ecom_silver1_products").alias("p")
+categories = spark.table("ecom_silver1_categories").alias("cat")
+dates = spark.table("ecom_silver1_order_dates").alias("d")
+
+silver2_enriched = (
+    items
+    .join(orders, F.col("oi.order_id") == F.col("o.order_id"), "inner")
+    .join(customers, F.col("o.customer_id") == F.col("c.customer_id"), "left")
+    .join(products, F.col("oi.product_id") == F.col("p.product_id"), "left")
+    .join(categories, F.col("p.category_id") == F.col("cat.category_id"), "left")
+    .join(dates, F.col("o.date_id") == F.col("d.date_id"), "left")
+    .withColumn("line_total_revenue", F.round(F.col("oi.quantity") * F.col("oi.unit_price"), 2))
+    .select(
+        F.col("oi.order_item_id"),
+        F.col("o.order_id"),
+        F.col("o.order_status"),
+        F.col("d.date_id"),
+        F.col("d.full_date").alias("order_date"),
+        F.col("c.customer_id"),
+        F.col("c.customer_name"),
+        F.col("c.email").alias("customer_email"),
+        F.col("p.product_id"),
+        F.col("p.product_name"),
+        F.col("cat.category_id"),
+        F.col("cat.category_name"),
+        F.col("oi.quantity"),
+        F.col("oi.unit_price"),
+        F.col("line_total_revenue")
+    )
+)
+
+silver2_enriched.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable("ecom_silver2_enriched_sales")
+print(f"✅ Silver 2 Complete: {silver2_enriched.count():,} enriched order line items combined.")
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+silver2 = spark.table("ecom_silver2_enriched_sales")
+
+# ==========================================
+# 1. DIMENSION TABLES
+# ==========================================
+dim_customers = (
+    spark.table("ecom_silver1_customers")
+    .select("customer_id", "customer_name", "email")
+)
+dim_customers.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_dim_customers")
+
+# Snowflake-flattened Dim_Products (includes Category Name directly for faster Power BI slicing)
+dim_products = (
+    spark.table("ecom_silver1_products").alias("p")
+    .join(spark.table("ecom_silver1_categories").alias("c"), "category_id", "left")
+    .select("p.product_id", "p.product_name", "p.category_id", "c.category_name", F.col("p.price").alias("catalog_price"))
+)
+dim_products.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_dim_products")
+
+dim_date = (
+    spark.table("ecom_silver1_order_dates")
+    .withColumn("year", F.year("full_date"))
+    .withColumn("month", F.month("full_date"))
+    .withColumn("month_name", F.date_format("full_date", "MMMM"))
+    .withColumn("quarter", F.concat(F.lit("Q"), F.quarter("full_date")))
+)
+dim_date.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_dim_date")
+
+# ==========================================
+# 2. FACT TABLE (Grain: 1 Row per Order Item)
+# ==========================================
+fact_sales = (
+    silver2.select(
+        "order_item_id",
+        "order_id",
+        "date_id",
+        "customer_id",
+        "product_id",
+        "order_status",
+        "quantity",
+        "unit_price",
+        "line_total_revenue"
+    )
+)
+fact_sales.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_fact_sales")
+
+# ==========================================
+# 3. BUSINESS REQUIREMENT MARTS (Power BI Ready)
+# ==========================================
+
+# KPI Mart 1: Category Performance & Revenue Share
+gold_category_kpis = (
+    silver2.filter(F.col("order_status") != "CANCELLED")
+    .groupBy("category_name")
+    .agg(
+        F.countDistinct("order_id").alias("total_orders"),
+        F.sum("quantity").alias("total_units_sold"),
+        F.sum("line_total_revenue").alias("total_revenue"),
+        F.round(F.avg("line_total_revenue"), 2).alias("avg_order_line_value")
+    )
+    .orderBy(F.desc("total_revenue"))
+)
+gold_category_kpis.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_category_kpis")
+
+# KPI Mart 2: Customer Lifetime Value (CLV) & Segmentation
+gold_customer_clv = (
+    silver2.filter(F.col("order_status") != "CANCELLED")
+    .groupBy("customer_id", "customer_name", "customer_email")
+    .agg(
+        F.countDistinct("order_id").alias("total_orders"),
+        F.sum("quantity").alias("total_items_purchased"),
+        F.sum("line_total_revenue").alias("lifetime_value"),
+        F.max("order_date").alias("last_order_date")
+    )
+    .withColumn(
+        "customer_tier",
+        F.when(F.col("lifetime_value") >= 1000, "VIP")
+         .when(F.col("lifetime_value") >= 300, "Regular")
+         .otherwise("Occasional")
+    )
+    .orderBy(F.desc("lifetime_value"))
+)
+gold_customer_clv.write.format("delta").mode("overwrite").saveAsTable("ecom_gold_customer_clv")
+
+print("✅ Gold Star Schema & Business KPI Marts ready for Power BI!")
+E-Commerce Retail Analytics — Databricks Medallion Lakehouse & Power BI
+
+An end-to-end **Data Engineering & Business Intelligence** pipeline built on **Databricks (PySpark + Delta Lake)**, **AWS S3**, and **Power BI**. This project ingests 6 relational e-commerce datasets (`customers`, `categories`, `products`, `order_dates`, `orders`, `order_items`), processes them through a multi-stage **Medallion Architecture (Bronze → Silver 1 → Silver 2 → Gold)**, and delivers executive retail KPIs via **Databricks SQL**.
+
+---
+
+## 🏗️ Lakehouse Architecture
+
+```text
+[AWS S3 Bucket] ──► [BRONZE LAYER] ──► [SILVER 1 LAYER] ──► [SILVER 2 LAYER] ──► [GOLD LAYER] ──► [Power BI]
+ 6 Raw CSVs         Raw Delta Tables   Cleaned Entities     Unified Sales        Star Schema       Executive
+                                       (Deduped & Typed)    (6-Table Join)       & KPI Marts       Dashboard
+```
+
+### Pipeline Stages
+1. **Bronze Layer (`01_bronze_s3_ingest.py`):** Ingests raw CSV files directly from AWS S3 (`s3a://`) into Delta Lake with ingestion timestamps and source file metadata.
+2. **Silver 1 Layer (`02_silver_1_clean_transform.py`):** Enforces schema types (`DECIMAL(10,2)`, `DATE`, `INT`), removes duplicate primary keys, filters corrupt rows, and standardizes text casing.
+3. **Silver 2 Layer (`03_silver_2_enriched_sales.py`):** Joins all 6 normalized entities into a single denormalized master table (`ecom_silver2_enriched_sales`) and computes `line_total_revenue`.
+4. **Gold Layer (`04_gold_star_schema_kpis.py`):**
